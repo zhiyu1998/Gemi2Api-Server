@@ -53,6 +53,13 @@ from gemini_models import (
 	resolve_builtin,
 	think_from_effort,
 )
+from gemini_media import (
+	MEDIA_CACHE,
+	MEDIA_MAX_BYTES,
+	fetch_and_cache_turn_media,
+	render_media_into_text,
+	should_fetch_turn_media,
+)
 from gemini_task import ensure_task_ready
 from gemini_tools import (
 	TOOL_FENCE_CLOSE,
@@ -1211,6 +1218,24 @@ def extract_image_markdown(response, base_url: str) -> str:
 	return result
 
 
+def _latest_user_prompt(messages: List[Message]) -> str:
+	"""取最后一条用户消息纯文本，用于识别原生 GIF 等按需媒体补查意图。"""
+	for msg in reversed(messages or ()):
+		if msg.role == "user":
+			return _content_to_text(msg.content)
+	return ""
+
+
+def _media_fallback_cookies() -> Dict[str, str]:
+	"""收集环境变量中的基础 Cookie，作为运行时 Cookie 罐的补充兜底。"""
+	cookies = load_extra_cookies()
+	if SECURE_1PSID:
+		cookies["__Secure-1PSID"] = SECURE_1PSID
+	if SECURE_1PSIDTS:
+		cookies["__Secure-1PSIDTS"] = SECURE_1PSIDTS
+	return cookies
+
+
 @app.post("/v1/chat/completions")
 async def create_chat_completion(
 	request: ChatCompletionRequest,
@@ -1232,6 +1257,7 @@ async def create_chat_completion(
 			tools=request.tools,
 			tool_choice=request.tool_choice,
 		)
+		latest_user_text = _latest_user_prompt(request.messages)
 		tools_active = bool(build_tools_instruction(request.tools, request.tool_choice)[0])
 		logger.info(
 			"Chat completion request: stream=%s requested_model=%s messages=%s temp_files=%s tools=%s",
@@ -1348,12 +1374,28 @@ async def create_chat_completion(
 						task_text = getattr(task_response, "text", "") or ""
 						task_thoughts = getattr(task_response, "thoughts", "") or ""
 						task_cid = task_response.metadata[0] if getattr(task_response, "metadata", None) else None
+						if task_cid:
+							captured_cid = task_cid
 						if not task_text.strip() and task_cid:
 							recovered = await fetch_readable_chat_response(gemini_client, task_cid, [2, 5, 10])
 							if recovered and getattr(recovered, "text", ""):
 								task_text = recovered.text
+						if task_cid and should_fetch_turn_media(latest_user_text, task_text, has_images=False, is_task=True):
+							media_items, finalized = await fetch_and_cache_turn_media(
+								gemini_client,
+								task_cid,
+								base_url,
+								get_image_signature,
+								fallback_cookies=_media_fallback_cookies(),
+							)
+							if media_items:
+								task_text, _ = render_media_into_text(task_text, media_items, finalized)
+						keep_task_chat = bool(task_cid and re.search(r"\[file-tag:\s*[^\]]+\]", task_text))
 						if task_cid:
 							task_text = render_task_file_links(task_text, task_cid)
+						if keep_task_chat:
+							# 非图片类 Task 文件仍需用户去 Gemini 网页手动导出，保留会话避免链接失效
+							captured_cid = None
 						if ENABLE_THINKING and task_thoughts:
 							yield make_chunk({"content": f"<think>\n{task_thoughts}\n</think>\n\n", "reasoning_content": task_thoughts})
 						if task_text:
@@ -1471,6 +1513,25 @@ async def create_chat_completion(
 					if thinking_started and not thinking_ended:
 						yield make_chunk({"content": "\n</think>\n\n"})
 
+					# 原生 GIF（models/omni_1p5_gif）等生成产物在正文只留占位符，需在删会话前从稀疏键 "60" 补查并缓存
+					stream_cid = (last_metadata[0] if last_metadata and len(last_metadata) > 0 else None) or captured_cid
+					if stream_cid and not stream_tool_calls and should_fetch_turn_media(
+						latest_user_text,
+						full_text,
+						has_images=yielded_images > 0,
+						is_task=False,
+					):
+						media_items, _finalized = await fetch_and_cache_turn_media(
+							gemini_client,
+							stream_cid,
+							base_url,
+							get_image_signature,
+							fallback_cookies=_media_fallback_cookies(),
+						)
+						for item in media_items:
+							yield make_chunk({"content": f"\n\n![{item['name']}]({item['proxy_url']})\n\n"})
+							yielded_images += 1
+
 					# Send finish chunk（有工具调用时 finish_reason 必须是 tool_calls）
 					if stream_tool_calls:
 						yield make_chunk({"tool_calls": tool_calls_for_stream(stream_tool_calls)}, finish_reason="tool_calls")
@@ -1517,14 +1578,11 @@ async def create_chat_completion(
 			return StreamingResponse(generate_stream(), media_type="text/event-stream")
 		else:
 			# Non-streaming response：借号 / 换号重试 / 归还都在 generate_with_cookie_pool 里
+			non_stream_cid = None
 			try:
 				response, gemini_client = await generate_with_cookie_pool(pool, conversation, gen_kwargs, model_spec)
-
-				if AUTO_DELETE_CHAT and hasattr(response, "metadata") and response.metadata and len(response.metadata) > 0:
-					cid = response.metadata[0]
-					asyncio.create_task(background_delete_chat(gemini_client, cid))
-				elif hasattr(response, "metadata") and response.metadata and len(response.metadata) > 0:
-					asyncio.create_task(background_verify_chat_persistence(gemini_client, response.metadata[0], "non-stream"))
+				if hasattr(response, "metadata") and response.metadata and len(response.metadata) > 0:
+					non_stream_cid = response.metadata[0]
 				elif not getattr(response, "metadata", None):
 					logger.warning("Non-stream response returned no Gemini metadata. This request may not map to a persistent Gemini chat.")
 
@@ -1543,18 +1601,38 @@ async def create_chat_completion(
 			raw_text = getattr(response, "text", None) or str(response)
 
 			# Task 模式：首轮可能只回「运行中」，正文稍后才会话里可见，补读一次
-			if model_spec.feature and not raw_text.strip():
-				task_cid = response.metadata[0] if getattr(response, "metadata", None) else None
-				if task_cid:
-					recovered = await fetch_readable_chat_response(gemini_client, task_cid, [2, 5, 10])
-					if recovered and getattr(recovered, "text", ""):
-						raw_text = recovered.text
+			if model_spec.feature and not raw_text.strip() and non_stream_cid:
+				recovered = await fetch_readable_chat_response(gemini_client, non_stream_cid, [2, 5, 10])
+				if recovered and getattr(recovered, "text", ""):
+					raw_text = recovered.text
 
-			# Task 生成的文件：[file-tag] 替换成 Gemini 会话链接，用户在浏览器里手动导出
-			if model_spec.feature:
-				task_cid = response.metadata[0] if getattr(response, "metadata", None) else None
-				if task_cid:
-					raw_text = render_task_file_links(raw_text, task_cid)
+			# 在删会话前先从稀疏键 "60"/"59" 提取原生 GIF / Task 图片产物并写入内存缓存
+			if non_stream_cid and should_fetch_turn_media(
+				latest_user_text,
+				raw_text,
+				has_images=bool(getattr(response, "images", None)),
+				is_task=bool(model_spec.feature),
+			):
+				media_items, finalized = await fetch_and_cache_turn_media(
+					gemini_client,
+					non_stream_cid,
+					base_url,
+					get_image_signature,
+					fallback_cookies=_media_fallback_cookies(),
+				)
+				if media_items:
+					raw_text, _ = render_media_into_text(raw_text, media_items, finalized)
+
+			keep_task_chat = bool(model_spec.feature and non_stream_cid and re.search(r"\[file-tag:\s*[^\]]+\]", raw_text))
+
+			# Task 生成的非图片文件：[file-tag] 替换成 Gemini 会话链接，用户在浏览器里手动导出
+			if model_spec.feature and non_stream_cid:
+				raw_text = render_task_file_links(raw_text, non_stream_cid)
+
+			if AUTO_DELETE_CHAT and non_stream_cid and not keep_task_chat:
+				asyncio.create_task(background_delete_chat(gemini_client, non_stream_cid))
+			elif non_stream_cid and not AUTO_DELETE_CHAT:
+				asyncio.create_task(background_verify_chat_persistence(gemini_client, non_stream_cid, "non-stream"))
 
 			# tools：把 ```tool_call``` 围栏解析成 OpenAI 的 tool_calls
 			tool_calls: List[Dict[str, Any]] = []
@@ -1616,6 +1694,31 @@ async def create_chat_completion(
 		raise HTTPException(status_code=500, detail=f"Error generating completion: {str(e)}")
 
 
+@app.get("/gemini-proxy/media")
+async def proxy_cached_media(token: str, sig: str):
+	"""返回已缓存的原生 GIF 或 Task 生成图片字节（独立于源会话生命周期）。"""
+	expected_sig = get_image_signature(token)
+	if not hmac.compare_digest(sig, expected_sig):
+		raise HTTPException(status_code=403, detail="Invalid signature")
+
+	item = MEDIA_CACHE.get(token)
+	if item is None:
+		raise HTTPException(status_code=404, detail="Media expired or not found")
+
+	safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", item.get("name") or "media.gif") or "media.gif"
+	return Response(
+		content=item["data"],
+		media_type=item.get("mime") or "image/gif",
+		headers={
+			"Content-Disposition": f'inline; filename="{safe_name}"',
+			"Cross-Origin-Resource-Policy": "cross-origin",
+			"Access-Control-Allow-Origin": "*",
+			"Cache-Control": "public, max-age=3600",
+			"X-Content-Type-Options": "nosniff",
+		},
+	)
+
+
 @app.get("/gemini-proxy/image")
 async def proxy_image(url: str, sig: str):
 	"""
@@ -1660,8 +1763,8 @@ async def proxy_image(url: str, sig: str):
 		"Referer": "https://gemini.google.com/",
 	}
 
-	# 10MB limit
-	MAX_BYTES = 10 * 1024 * 1024
+	# 25MB limit（原生动图体积通常在 2~10MB）
+	MAX_BYTES = MEDIA_MAX_BYTES
 
 	# Use scoped cookies to prevent leakage during redirects
 	jar = httpx.Cookies()

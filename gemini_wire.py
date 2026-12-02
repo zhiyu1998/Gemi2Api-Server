@@ -33,6 +33,9 @@ _active_spec: contextvars.ContextVar[Optional[ModelSpec]] = contextvars.ContextV
 #: 需要补槽位时数组要够长（Go 版固定发 99 槽）
 _WIRE_MIN_SLOTS = 99
 
+#: 官网网页端普通对话请求带的输入框工具能力位（含视频/GIF 生成路由能力）
+_CHAT_TOOL_CAPABILITIES = [4, 27, 28, 16, 19, 12]
+
 
 @contextlib.contextmanager
 def active_spec(spec: Optional[ModelSpec]):
@@ -155,13 +158,10 @@ def _rewrite_freq(freq: str, spec: ModelSpec) -> str:
 def _apply_slots(inner: list, spec: ModelSpec) -> None:
 	"""按规格补/改槽位。
 
-	只动模型选择相关的槽，提示词、附件、Gem、临时对话这些库已经填好的槽保持原样。
+	只动模型选择与能力选择相关的槽，提示词、附件、Gem、临时对话这些库已经填好的槽保持原样。
 	"""
 	think = spec.think_wire
-	# 档位 3（4 Neon）/ 8（4 Carbon）要写 inner[79]；思考档非普通要写 inner[80]。
-	# 库 2.0.0 只开 69 槽，这两个位置得先把数组拉长才写得进去。
-	needs_extra = spec.mode in (3, 8) or think != THINK_NORMAL
-	if needs_extra and len(inner) < _WIRE_MIN_SLOTS:
+	if len(inner) < _WIRE_MIN_SLOTS:
 		inner.extend([None] * (_WIRE_MIN_SLOTS - len(inner)))
 
 	if len(inner) > 79:
@@ -175,10 +175,8 @@ def _apply_slots(inner: list, spec: ModelSpec) -> None:
 	# inner[49]=featureMode、inner[83]=1；inner[6]/[30]/[68]/[91]/[96]/[98] 用 Task 自己的值，
 	# 不能沿用 mode 8 防挂那套（会给 inner[6]=[1]、inner[68]=2，Task 下是错的）。
 	if spec.feature:
-		if len(inner) < _WIRE_MIN_SLOTS:
-			inner.extend([None] * (_WIRE_MIN_SLOTS - len(inner)))
 		inner[6] = [0]
-		inner[30] = [4, 27, 28, 16, 19, 12]
+		inner[30] = list(_CHAT_TOOL_CAPABILITIES)
 		inner[49] = spec.feature
 		inner[68] = 1
 		inner[83] = 1
@@ -187,19 +185,28 @@ def _apply_slots(inner: list, spec: ModelSpec) -> None:
 		inner[98] = 1
 		return
 
-	if spec.mode != 8:
+	deep_research = isinstance(inner[3], str) and inner[3].startswith("!")
+
+	if spec.mode == 8:
+		# 档位 8 的必需槽位。inner[49]=40 是让付费号不挂的那一个，
+		# 但它会关掉思考档——深度研究（inner[3] 为长 token）自己要用 inner[49]，
+		# 那种请求不覆盖。
+		inner[6] = [1]
+		inner[30] = []
+		if not deep_research:
+			inner[49] = 40
+		inner[68] = 2
+		inner[83] = 1
+		inner[91] = 1
+		inner[96] = 1
+		inner[98] = 1
 		return
 
-	# 档位 8 的必需槽位。inner[49]=40 是让付费号不挂的那一个，
-	# 但它会关掉思考档——深度研究（inner[3] 为长 token）自己要用 inner[49]，
-	# 那种请求不覆盖。
-	deep_research = isinstance(inner[3], str) and inner[3].startswith("!")
-	inner[6] = [1]
-	inner[30] = []
+	# 普通对话模型（非 mode 8 / 非 feature）：补齐官网完整能力列表，使自然口语可触发
+	# models/omni_1p5_gif 等原生媒体生成；深度研究请求不覆盖其专用槽位。
 	if not deep_research:
-		inner[49] = 40
-	inner[68] = 2
-	inner[83] = 1
-	inner[91] = 1
-	inner[96] = 1
-	inner[98] = 1
+		inner[6] = [0]
+		inner[30] = list(_CHAT_TOOL_CAPABILITIES)
+		inner[68] = 1
+		inner[91] = 0
+		inner[98] = 1

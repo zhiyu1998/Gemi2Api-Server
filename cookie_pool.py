@@ -189,16 +189,39 @@ def mask_email(value: str) -> str:
 
 @dataclass(frozen=True)
 class CookieEntry:
-	"""一个 Gemini 账号（1PSID + 1PSIDTS）。"""
+	"""一个 Gemini 账号（1PSID + 1PSIDTS + 可选账号独立额外 Cookie）。"""
 
 	psid: str
 	psidts: str
 	label: str = ""
+	extras: tuple = ()
 
 	@property
 	def name(self) -> str:
 		"""日志 / 面板里的账号名字。"""
 		return self.label or mask_secret(self.psid)
+
+	def extras_dict(self) -> Dict[str, str]:
+		"""把冻结的额外 Cookie 元组转回字典。"""
+		return {str(k): str(v) for k, v in self.extras if k and v}
+
+
+def _normalize_extras(raw_extras: Any, raw_cookie: str = "") -> tuple:
+	"""把账号独立的额外 Cookie（dict / 字符串 / 整段 Cookie）清洗成可哈希元组。"""
+	merged: Dict[str, str] = {}
+	if raw_cookie:
+		_p, _t, parsed = split_cookie_bundle(raw_cookie)
+		merged.update(parsed)
+	if isinstance(raw_extras, dict):
+		for key, val in raw_extras.items():
+			k = str(key or "").strip()
+			v = str(val or "").strip()
+			if k and v and k not in _PSID_KEYS and k not in _PSIDTS_KEYS:
+				merged[k] = v
+	elif isinstance(raw_extras, str) and raw_extras.strip():
+		_p, _t, parsed = split_cookie_bundle(raw_extras)
+		merged.update(parsed)
+	return tuple(sorted(merged.items()))
 
 
 def _entry_from_delimited(line: str) -> CookieEntry:
@@ -237,11 +260,17 @@ def parse_cookie_entries(raw: str) -> List[CookieEntry]:
 			if isinstance(item, str):
 				entries.append(_entry_from_delimited(item))
 			elif isinstance(item, dict):
+				raw_cookie = str(item.get("cookie") or "").strip()
 				psid = str(item.get("psid") or item.get("secure_1psid") or item.get("__Secure-1PSID") or "").strip()
 				psidts = str(item.get("psidts") or item.get("secure_1psidts") or item.get("__Secure-1PSIDTS") or "").strip()
+				if raw_cookie and (not psid or not psidts):
+					parsed_psid, parsed_psidts, _ = split_cookie_bundle(raw_cookie)
+					psid = psid or parsed_psid
+					psidts = psidts or parsed_psidts
 				label = str(item.get("label") or item.get("name") or "").strip()
+				extras = _normalize_extras(item.get("extras"), raw_cookie=raw_cookie)
 				if psid and psidts:
-					entries.append(CookieEntry(psid, psidts, label))
+					entries.append(CookieEntry(psid, psidts, label, extras=extras))
 				else:
 					logger.warning("跳过一条缺少 psid/psidts 的 Cookie 配置：%s", mask_secret(psid))
 			else:
@@ -520,9 +549,10 @@ class CookiePool:
 				try:
 					logger.info("初始化账号 %s（%s 1PSIDTS）", slot.entry.name, source)
 					client = GeminiClient(slot.entry.psid, psidts)
-					if self.extra_cookies:
+					per_account_extras = slot.entry.extras_dict() or self.extra_cookies
+					if per_account_extras:
 						# 整段 Cookie 里的 OSID / __Secure-OSID / SID 等：多账号会话靠它们选中登录态
-						client.cookies = self.extra_cookies
+						client.cookies = per_account_extras
 					await client.init(timeout=self.init_timeout)
 					if self.install_shim is not None:
 						self.install_shim(client)
