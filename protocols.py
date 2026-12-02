@@ -20,6 +20,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from gemini_media import fetch_and_cache_turn_media, render_media_into_text, should_fetch_turn_media
 from gemini_tools import build_tools_instruction, parse_tool_calls
 
 
@@ -166,14 +167,23 @@ async def _generate_text(model_name: str, prompt: str) -> tuple:
 	pool = await main.get_gemini_pool()
 	response, _client = await main.generate_with_cookie_pool(pool, prompt, _gen_kwargs(spec), spec)
 	text = getattr(response, "text", None) or ""
-	if spec.feature:
-		cid = response.metadata[0] if getattr(response, "metadata", None) else None
-		if not text.strip() and cid:
-			recovered = await main.fetch_readable_chat_response(_client, cid, [2, 5, 10])
-			if recovered and getattr(recovered, "text", ""):
-				text = recovered.text
-		if cid:
-			text = main.render_task_file_links(text, cid)
+	cid = response.metadata[0] if getattr(response, "metadata", None) else None
+	if spec.feature and not text.strip() and cid:
+		recovered = await main.fetch_readable_chat_response(_client, cid, [2, 5, 10])
+		if recovered and getattr(recovered, "text", ""):
+			text = recovered.text
+	if cid and should_fetch_turn_media(prompt, text, has_images=bool(getattr(response, "images", None)), is_task=bool(spec.feature)):
+		media_items, finalized = await fetch_and_cache_turn_media(
+			_client,
+			cid,
+			main.PUBLIC_BASE_URL,
+			main.get_image_signature,
+			fallback_cookies=main._media_fallback_cookies(),
+		)
+		if media_items:
+			text, _ = render_media_into_text(text, media_items, finalized)
+	if spec.feature and cid:
+		text = main.render_task_file_links(text, cid)
 	return spec, response, text
 
 
@@ -201,6 +211,16 @@ async def _stream_chunks(model_name: str, prompt: str) -> AsyncIterator[tuple]:
 				recovered = await main.fetch_readable_chat_response(lease.client, cid, [2, 5, 10])
 				if recovered and getattr(recovered, "text", ""):
 					text = recovered.text
+			if cid and should_fetch_turn_media(prompt, text, has_images=False, is_task=True):
+				media_items, finalized = await fetch_and_cache_turn_media(
+					lease.client,
+					cid,
+					main.PUBLIC_BASE_URL,
+					main.get_image_signature,
+					fallback_cookies=main._media_fallback_cookies(),
+				)
+				if media_items:
+					text, _ = render_media_into_text(text, media_items, finalized)
 			if cid:
 				text = main.render_task_file_links(text, cid)
 			if getattr(response, "thoughts", None):
@@ -209,16 +229,31 @@ async def _stream_chunks(model_name: str, prompt: str) -> AsyncIterator[tuple]:
 				yield ("text", text)
 			lease.succeed()
 			return
+		last_cid = None
+		collected_text = ""
 		async for chunk in lease.client.generate_content_stream(prompt, **_gen_kwargs(spec)):
 			metadata = getattr(chunk, "metadata", None)
 			if metadata:
+				if len(metadata) > 0 and not last_cid:
+					last_cid = metadata[0]
 				yield ("metadata", metadata)
 			thoughts = getattr(chunk, "thoughts_delta", None)
 			if thoughts:
 				yield ("thinking", thoughts)
 			delta = getattr(chunk, "text_delta", None)
 			if delta:
+				collected_text += delta
 				yield ("text", delta)
+		if last_cid and should_fetch_turn_media(prompt, collected_text, has_images=False, is_task=False):
+			media_items, _finalized = await fetch_and_cache_turn_media(
+				lease.client,
+				last_cid,
+				main.PUBLIC_BASE_URL,
+				main.get_image_signature,
+				fallback_cookies=main._media_fallback_cookies(),
+			)
+			for item in media_items:
+				yield ("text", f"\n\n![{item['name']}]({item['proxy_url']})\n\n")
 		lease.succeed()
 	except Exception as exc:
 		lease.fail(exc)
