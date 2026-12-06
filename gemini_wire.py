@@ -5,7 +5,8 @@ gemini-webapi 只把模型 hex 写进 ``x-goog-ext-525001261-jspb``，4 系列�
 
 1. header 下标 14 的**档位**：4 Carbon/Argon 必须写 8，4 Neon 写 3，光有 hex 不生效；
 2. header 下标 15 / ``inner[80]`` 的**思考档**：1 普通、2 扩展(High)、4 中档；
-3. 档位 8 的请求要补 ``inner[49]=40`` 等槽位，否则付费号上会挂到超时。
+3. 防挂槽位 ``inner[49]=40``：档位 8 恒补；付费号在档位 1/6（普通思考档）与
+   登录号的档位 3 上也要补，否则会高频挂起或返回兜底失败文案（免费/匿名号不补）。
 
 这些槽位在不同版本的库里位置不一样（2.0.0 的 inner 只有 69 槽，2.1.1 是 81 槽），
 所以不改编库，而是在 HTTP 层做一次改写：拿到真正要发出去的 header 和 ``f.req``，
@@ -81,7 +82,7 @@ def install(client) -> bool:
 	def stream(method, url, *args, **kwargs):
 		if "StreamGenerate" in str(url):
 			try:
-				_rewrite_request(kwargs)
+				_rewrite_request(kwargs, client)
 			except Exception:
 				logger.exception("Gemini wire: 改写 StreamGenerate 请求失败，按原样发送")
 		return original_stream(method, url, *args, **kwargs)
@@ -115,7 +116,53 @@ class _SessionProxy:
 		return getattr(self._session, name)
 
 
-def _rewrite_request(kwargs: Dict[str, Any]) -> None:
+def _cookie_value(client, name: str) -> str:
+	"""从 client.cookies（dict 或 http.cookiejar）里取 cookie 值，拿不到返回空串。"""
+	cookies = getattr(client, "cookies", None)
+	if not cookies:
+		return ""
+	try:
+		value = cookies.get(name)  # dict / RequestsCookieJar 都支持
+		if value:
+			return str(value)
+	except Exception:
+		pass
+	try:  # 兜底：http.cookiejar.CookieJar
+		for cookie in cookies:
+			if getattr(cookie, "name", None) == name:
+				return str(getattr(cookie, "value", "") or "")
+	except (TypeError, AttributeError):
+		pass
+	return ""
+
+
+def _account_state(client) -> "tuple[bool, bool]":
+	"""读账号状态，返回 ``(paid_tier, logged_in)``。
+
+	- ``paid_tier``：``usage_info["tier"]["id"] > 1``（gemini-webapi 2.1.1 的
+	  ``_fetch_usage_info`` 产物）。取不到或解析失败一律按免费号处理（保守，
+	  宁可不补防挂槽位，不给免费号引入回归）。
+	- ``logged_in``：``__Secure-1PSID`` 存在且不是匿名占位（gemini-webapi 匿名号
+	  用字符串 ``"None"`` 初始化）。
+	"""
+	paid_tier = False
+	try:
+		usage = getattr(client, "usage_info", None)
+		if isinstance(usage, dict):
+			tier = usage.get("tier")
+			if isinstance(tier, dict):
+				tier_id = tier.get("id")
+				if isinstance(tier_id, int) and tier_id > 1:
+					paid_tier = True
+	except Exception:
+		logger.debug("Gemini wire: 读取 usage_info 失败，按免费号处理", exc_info=True)
+
+	psid = _cookie_value(client, "__Secure-1PSID")
+	logged_in = bool(psid) and psid != "None"
+	return paid_tier, logged_in
+
+
+def _rewrite_request(kwargs: Dict[str, Any], client=None) -> None:
 	spec = _active_spec.get()
 	if spec is None:
 		return
@@ -134,10 +181,11 @@ def _rewrite_request(kwargs: Dict[str, Any]) -> None:
 
 	data = kwargs.get("data")
 	if isinstance(data, dict) and isinstance(data.get("f.req"), str):
-		data["f.req"] = _rewrite_freq(data["f.req"], spec)
+		paid_tier, logged_in = _account_state(client) if client is not None else (False, False)
+		data["f.req"] = _rewrite_freq(data["f.req"], spec, paid_tier=paid_tier, logged_in=logged_in)
 
 
-def _rewrite_freq(freq: str, spec: ModelSpec) -> str:
+def _rewrite_freq(freq: str, spec: ModelSpec, *, paid_tier: bool = False, logged_in: bool = False) -> str:
 	"""重写 f.req 里的 inner 数组槽位。解析失败就原样返回。"""
 	try:
 		outer = json.loads(freq)
@@ -149,16 +197,17 @@ def _rewrite_freq(freq: str, spec: ModelSpec) -> str:
 	if not isinstance(inner, list):
 		return freq
 
-	_apply_slots(inner, spec)
+	_apply_slots(inner, spec, paid_tier=paid_tier, logged_in=logged_in)
 
 	outer[1] = json.dumps(inner)
 	return json.dumps(outer)
 
 
-def _apply_slots(inner: list, spec: ModelSpec) -> None:
+def _apply_slots(inner: list, spec: ModelSpec, *, paid_tier: bool = False, logged_in: bool = False) -> None:
 	"""按规格补/改槽位。
 
 	只动模型选择与能力选择相关的槽，提示词、附件、Gem、临时对话这些库已经填好的槽保持原样。
+	``paid_tier`` / ``logged_in`` 来自账号状态（见 :func:`_account_state`），用于防挂槽位。
 	"""
 	think = spec.think_wire
 	if len(inner) < _WIRE_MIN_SLOTS:
@@ -210,3 +259,14 @@ def _apply_slots(inner: list, spec: ModelSpec) -> None:
 		inner[68] = 1
 		inner[91] = 0
 		inner[98] = 1
+
+		# 防挂槽位（对齐 gemini-web2api-go 的 applyNoHangSlots，见上游 issue #64）：
+		# - 付费档 + mode 1/6 + 普通思考档：服务端收紧了缺 inner[49]=40 的校验，
+		#   不补会高频挂起或返回兜底失败文案。不给 High 思考档补（inner[49]=40
+		#   会关掉思考链），不给免费/匿名号补（避免破坏免费号临时对话、匿名空响应）。
+		# - 已登录 + mode 3（4 Neon）：同样需要 inner[49]=40；免费号发 mode 3
+		#   本就挂到超时，补上后仅登录号受益，匿名号不补。
+		if paid_tier and spec.mode in (1, 6) and think == THINK_NORMAL:
+			inner[49] = 40
+		elif spec.mode == 3 and logged_in:
+			inner[49] = 40
