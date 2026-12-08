@@ -140,10 +140,10 @@ def _account_state(client) -> "tuple[bool, bool]":
 	"""读账号状态，返回 ``(paid_tier, logged_in)``。
 
 	- ``paid_tier``：``usage_info["tier"]["id"] > 1``（gemini-webapi 2.1.1 的
-	  ``_fetch_usage_info`` 产物）。取不到或解析失败一律按免费号处理（保守，
-	  宁可不补防挂槽位，不给免费号引入回归）。
-	- ``logged_in``：``__Secure-1PSID`` 存在且不是匿名占位（gemini-webapi 匿名号
-	  用字符串 ``"None"`` 初始化）。
+		``_fetch_usage_info`` 产物）。取不到或解析失败一律按免费号处理（保守，
+		宁可不补防挂槽位，不给免费号引入回归）。
+	- ``logged_in``：``__Secure-1PSID`` 存在且非占位值。guest/匿名请求通常不带该
+		cookie；``"None"`` 是历史占位，此处保留该判断作防御性守卫（无害）。
 	"""
 	paid_tier = False
 	try:
@@ -261,11 +261,14 @@ def _apply_slots(inner: list, spec: ModelSpec, *, paid_tier: bool = False, logge
 		inner[98] = 1
 
 		# 防挂槽位（对齐 gemini-web2api-go 的 applyNoHangSlots，见上游 issue #64）：
-		# - 付费档 + mode 1/6 + 普通思考档：服务端收紧了缺 inner[49]=40 的校验，
-		#   不补会高频挂起或返回兜底失败文案。不给 High 思考档补（inner[49]=40
-		#   会关掉思考链），不给免费/匿名号补（避免破坏免费号临时对话、匿名空响应）。
-		# - 已登录 + mode 3（4 Neon）：同样需要 inner[49]=40；免费号发 mode 3
-		#   本就挂到超时，补上后仅登录号受益，匿名号不补。
+		# - 付费档 + mode 1/6 + 普通思考档：补 inner[49]=40；不补会高频挂起或吐兜底
+		#   失败文案。仅 mode 1/6 排除 High（40 会关掉思考链）；免费/匿名号不补。
+		#   mode 1/6 的 medium(4) 档上游未实测，此处沿用「仅普通档补」并留待验证。
+		# - 已登录 + mode 3（4 Neon）：无条件补（不看思考档）。代价：Neon 的
+		#   High/Medium 思考档会被降级为普通（参考实现 2026-11-30 实测：不带 49
+		#   的 -thinking 0/3 全挂，带 40 的 -thinking 3/3 但只回报普通 "4 Neon"）。
+		#   匿名不补（会 0.2s 回空响应）。
+		#   注意：不要给 mode 3 加 think!=EXTENDED 守卫——会把 Neon -thinking 重新弄挂。
 		if paid_tier and spec.mode in (1, 6) and think == THINK_NORMAL:
 			inner[49] = 40
 		elif spec.mode == 3 and logged_in:
